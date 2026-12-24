@@ -1,0 +1,251 @@
+# =============================================================================
+# Configuration centrale du projet AASR-IDS
+# Toutes les chemins relatifs sont resolus depuis la racine du projet.
+# =============================================================================
+
+project:
+  name: "AASR-IDS"
+  version: "0.1.0"
+  random_state: 42
+
+data:
+  # CSV officiels CIC-IDS2017 (MachineLearningCSV.zip) hors Git/GitHub.
+  raw_dir: "data/raw_external/cicids2017"
+  synthetic_path: "data/synthetic/cicids2017_synthetic_demo.csv"
+  interim_dir: "data/interim"
+  processed_dir: "data/processed"
+  artifacts_dir: "artifacts"
+  reports_dir: "reports"
+  raw_glob: "*.csv"
+
+  # Limites pour les machines modestes. null = tout charger.
+  # Lecture par chunks avec echantillonnage stratifie sur tout le fichier.
+  max_rows_per_file: 80000
+  # Plafond global, echantillonne de facon stratifiee apres concatenation.
+  sample_rows: 400000
+  # Taille du jeu synthetique de demonstration (fallback sans CSV reel).
+  synthetic_rows: 30000
+
+  label_column: "Label"
+  source_file_column: "source_file"
+  capture_day_column: "capture_day"
+
+  # Colonnes explicitement exclues : identifiants, IP, timestamps, doublons.
+  # Elles ne doivent JAMAIS entrer dans la matrice X (risque de fuite).
+  drop_columns:
+    - "Flow ID"
+    - "Source IP"
+    - "Destination IP"
+    - "Source Port"
+    - "Timestamp"
+    - "SimillarHTTP"
+    - "Unnamed: 0"
+    - "Fwd Header Length.1"   # doublon connu de Fwd Header Length dans CIC-IDS2017
+
+  # Colonnes conservees mais a surveiller (pouvoir discriminant excessif).
+  sensitive_columns:
+    - "Destination Port"
+    - "Init_Win_bytes_forward"
+    - "Init_Win_bytes_backward"
+
+  # Nettoyage
+  drop_na: false                 # false => imputation mediane ajustee sur le train uniquement
+  impute_strategy: "median"      # median | mean | most_frequent
+  drop_inf: true
+  max_missing_frac_per_row: 1.0  # 1.0 = ne supprime aucune ligne pour NaN
+  drop_exact_duplicates: true
+  drop_conflicting_duplicates: true
+  drop_constant_columns: true
+  min_class_count: 30
+  rare_class_policy: "drop"      # drop | merge | keep
+  unknown_label_policy: "other"  # other | drop
+
+split:
+  test_size: 0.20
+  val_size: 0.10                 # proportion du dataset total
+  strategy: "stratified"         # stratified | group  (group = par jour/fichier de capture)
+  group_column: "capture_day"
+  purge_cross_split_duplicates: true
+
+preprocessing:
+  scaler: "robust"               # standard | robust | minmax
+  log1p: true                    # log1p signe pour les variables tres asymetriques
+  clip_scaled: null              # ex: 20.0 pour borner les valeurs extremes apres scaling
+  correlation_threshold: 0.98    # utilise a l'etape 3 (feature selection)
+  save_raw_splits: true          # conserve X non normalise pour SHAP / analyse d'erreurs
+
+eda:
+  sample_for_plots: 50000
+  max_corr_features: 40
+  top_features: 12
+  leakage_auc_threshold: 0.98
+  figure_dpi: 150
+
+selection:
+  variance_threshold: 0.0        # 0 = retire uniquement les colonnes constantes
+  correlation_threshold: 0.98    # |rho| de Spearman au-dela duquel on retire un membre
+  rf_estimators: 200             # importance Random Forest
+  rf_max_depth: null
+  rf_max_samples: 60000          # echantillon stratifie pour l'importance RF
+  mi_sample_rows: 20000          # echantillon stratifie pour l'information mutuelle
+  eval_estimators: 120           # modele rapide utilise pour la courbe/ablation
+  eval_max_depth: 18
+  eval_max_rows: 30000           # plafond de lignes pour la validation croisee
+  cv_folds: 3
+  curve_fractions: [0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.0]
+  min_features: 8
+  parsimony_tolerance: 0.005     # accepte -0.005 de F1 macro pour retirer des variables
+  top_k_report: 15
+  run_ablation: true
+
+imbalance:
+  strategy: "class_weight"       # class_weight | smote | both | undersample | none
+  materialize_train: false       # true = ecrit un train re-echantillonne (attention au stockage)
+  smote_k_neighbors: 5
+  smote_target_ratio: 0.15       # cible = 15 % de l'effectif majoritaire
+  smote_min_target: 500
+  undersample_ratio: 0.25        # garde 25 % de la classe majoritaire
+
+models:
+  cv_folds: 3
+  n_jobs: 4                      # borne pour ne pas affamer une machine 8 Go de RAM
+  test_size: 0.20                # utilise a l'etape 5 pour l'evaluation finale
+  selection_metric: "f1_macro"
+  use_selected_features: true    # lire artifacts/selected_features.json
+  max_train_rows: 60000          # plafond pour la recherche d'hyperparametres (refit sur tout le train)
+  search_iter: 3                 # tirages RandomizedSearchCV par modele
+  random_state: 42
+  scoring:
+    - "f1_macro"
+    - "f1_weighted"
+    - "precision_macro"
+    - "recall_macro"
+  candidates:
+    logistic_regression:
+      enabled: true
+      param_grid:
+        C: [0.1, 1.0, 10.0]
+    random_forest:
+      enabled: true
+      param_grid:
+        n_estimators: [100, 200]
+        max_depth: [null, 16]
+        min_samples_leaf: [1, 3]
+        max_features: ["sqrt"]
+    lightgbm:
+      enabled: true
+      param_grid:
+        n_estimators: [200, 300]
+        learning_rate: [0.05, 0.1]
+        num_leaves: [31]
+        min_child_samples: [20, 50]
+
+evaluation:
+  target_fpr: 0.001              # 0.1 % de faux positifs sur les flux normaux
+  target_recall: null            # prioritaire si renseigne
+  inference_batch_size: 1024
+  shap_sample_rows: 2000
+  error_cases: 20
+  top_confusions: 8
+  # Variables brutes affichees dans l'analyse des faux positifs / faux negatifs.
+  error_features:
+    - "Flow Duration"
+    - "Total Fwd Packets"
+    - "Total Backward Packets"
+    - "Flow Bytes/s"
+    - "Destination Port"
+    - "Init_Win_bytes_forward"
+    - "Init_Win_bytes_backward"
+
+explain:
+  leakage_max_rows: 30000        # plafond pour l'experience de fuite controlee
+  fast_estimators: 200
+  fast_learning_rate: 0.1
+  fast_num_leaves: 31
+
+deployment:
+  # null = reprendre le point de fonctionnement choisi a l'etape 5
+  # (seuil associe au FPR cible). Une valeur explicite l'ecrase.
+  threshold: null
+  # Colonnes brutes recopiees dans la sortie et les alertes, jamais dans X.
+  context_columns:
+    - "Source IP"
+    - "Destination IP"
+    - "Source Port"
+    - "Destination Port"
+    - "Timestamp"
+    - "capture_day"
+    - "source_file"
+  sensor_name: "aasr-sensor"
+  demo_rows: 2000                 # taille de l'echantillon de demonstration
+  cef:
+    vendor: "AASR"
+    product: "AASR-IDS"
+    version: "0.1.0"
+    device_event_class_id: 100
+  syslog:
+    host: null                    # null = pas d'envoi reseau
+    port: 514
+    protocol: "udp"               # udp | tcp
+    facility: 1                   # security/authorization
+    hostname: null                # null = nom de la machine
+    timeout: 3.0
+
+# =============================================================================
+# Correspondance des libelles bruts vers les familles d'attaques.
+# Compatible CIC-IDS2017 et CSE-CIC-IDS2018 (les variantes sont listees).
+# La normalisation ignore la casse, les tirets et la ponctuation.
+# =============================================================================
+labels:
+  normal_labels:
+    - "BENIGN"
+    - "Benign"
+    - "Normal"
+    - "normal"
+
+  family_map:
+    "DoS/DDoS":
+      - "DoS Hulk"
+      - "DoS GoldenEye"
+      - "DoS Slowloris"
+      - "DoS Slowhttptest"
+      - "DDoS"
+      - "DoS attacks-Hulk"
+      - "DoS attacks-GoldenEye"
+      - "DoS attacks-Slowloris"
+      - "DoS attacks-SlowHTTPTest"
+      - "DDOS attack-HOIC"
+      - "DDOS attack-LOIC-UDP"
+      - "DDoS attacks-LOIC-HTTP"
+
+    "PortScan":
+      - "PortScan"
+      - "Portscan"
+
+    "Brute Force":
+      - "FTP-Patator"
+      - "SSH-Patator"
+      - "FTP-BruteForce"
+      - "SSH-Bruteforce"
+      - "Brute Force -Web"
+      - "Brute Force -XSS"
+
+    "Web Attack":
+      - "Web Attack – Brute Force"
+      - "Web Attack – XSS"
+      - "Web Attack – Sql Injection"
+      - "Web Attack - Brute Force"
+      - "Web Attack - XSS"
+      - "Web Attack - Sql Injection"
+      - "SQL Injection"
+      - "XSS"
+
+    "Bot":
+      - "Bot"
+
+    "Infiltration":
+      - "Infiltration"
+      - "Infilteration"
+
+    "Heartbleed":
+      - "Heartbleed"
